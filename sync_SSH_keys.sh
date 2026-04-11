@@ -1,6 +1,6 @@
 #!/bin/bash
 
-USER="debian"
+USER=$(whoami)
 GH_USER="krogstrup"
 ALLOW_URL="https://raw.githubusercontent.com/$GH_USER/homelab-access/main/allowed_keys.txt"
 
