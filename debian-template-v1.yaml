@@ -200,74 +200,59 @@ write_files:
     content: |
       #!/bin/bash
       set -euo pipefail
-
+      
       TTL_MINUTES="15"
       LOG_TAG="breakglass-root"
-
+      TOKEN_FILE="/run/proxmox-breakglass.token"
+      
       usage() {
         echo "Usage: $0 activate|expire|status"
       }
-
-      ensure_root_and_console() {
+      
+      ensure_breakglass_context() {
         [ "$(id -u)" -eq 0 ] || { echo "Must run as root"; exit 1; }
-        if [ ! -t 1 ]; then
-          echo "Must run from an interactive console"
+      
+        if [ ! -f "$TOKEN_FILE" ]; then
+          echo "Break-glass denied: no token present"
           exit 1
         fi
-        if [ -n "${SSH_CONNECTION:-}" ] || [ -n "${SSH_TTY:-}" ]; then
-          echo "Break-glass activation is console-only; SSH sessions are not allowed"
+      
+        if ! grep -qx "ALLOW_BREAKGLASS" "$TOKEN_FILE"; then
+          echo "Break-glass denied: invalid token"
           exit 1
         fi
-        case "$(tty || true)" in
-          /dev/tty*|/dev/console|/dev/hvc*|/dev/ttyS*) ;;
-          *)
-            echo "Unsupported terminal for break-glass activation"
-            exit 1
-            ;;
-        esac
+      
+        rm -f "$TOKEN_FILE"
       }
-
+      
       activate() {
-        ensure_root_and_console
-
-        local tty_name
-        tty_name="$(tty || true)"
-        logger -t "${LOG_TAG}" "Activation requested from ${tty_name}"
-
+        ensure_breakglass_context
+      
+        logger -t "${LOG_TAG}" "Break-glass activation via Proxmox"
+      
         passwd -u root >/dev/null 2>&1 || true
-        local password
-        password="$(openssl rand -base64 24 | tr -d '\n')"
-        echo "root:${password}" | chpasswd
-
+      
+        PASSWORD="$(openssl rand -base64 24 | tr -d '\n')"
+        echo "root:${PASSWORD}" | chpasswd
+      
         systemd-run --unit breakglass-root-expire --on-active="${TTL_MINUTES}m" --collect \
           /usr/local/sbin/proxmox-breakglass-root expire >/dev/null
-
-        echo "[BREAKGLASS] Root password is valid for ${TTL_MINUTES} minutes:"
-        echo "${password}"
-        logger -t "${LOG_TAG}" "Temporary root credential issued for ${TTL_MINUTES} minutes"
+      
+        echo "[BREAKGLASS] Root password valid for ${TTL_MINUTES} minutes:"
+        echo "${PASSWORD}"
+      
+        logger -t "${LOG_TAG}" "Temporary root password issued"
       }
-
+      
       expire() {
         passwd -l root >/dev/null 2>&1 || true
         logger -t "${LOG_TAG}" "Root account relocked"
       }
-
+      
       status() {
-        local pw_state
-        pw_state="$(passwd -S root | awk '{print $2}')"
-        if [ "${pw_state}" = "L" ]; then
-          echo "root account is locked"
-        else
-          echo "root account is unlocked"
-        fi
-
-        if systemctl is-active --quiet breakglass-root-expire.service; then
-          echo "expiry timer unit is active"
-        else
-          echo "no active expiry timer"
-        fi
+        passwd -S root
       }
-
+      
       case "${1:-}" in
         activate) activate ;;
         expire) expire ;;
@@ -290,8 +275,7 @@ write_files:
           ip protocol icmp accept
           ip6 nexthdr icmpv6 accept
 
-          tcp dport 22 ct state new limit rate 30/minute burst 20 packets accept
-          tcp dport 22 drop
+          tcp dport 22 accept
         }
 
         chain forward {
@@ -336,18 +320,6 @@ write_files:
 
       [Install]
       WantedBy=multi-user.target
-
-  - path: /etc/systemd/system/sync-ssh-keys.service
-    permissions: '0644'
-    content: |
-      [Unit]
-      Description=Synchronize SSH authorized_keys from GitHub + allow-list
-      Wants=network-online.target
-      After=network-online.target
-
-      [Service]
-      Type=oneshot
-      ExecStart=/usr/local/bin/sync_SSH_keys.sh
 
   - path: /etc/systemd/system/breakglass-root-lock.service
     permissions: '0644'
@@ -402,19 +374,16 @@ write_files:
   - path: /etc/motd.d/99-breakglass
     permissions: '0644'
     content: |
-      Break-glass access (Proxmox console only):
-        sudo /usr/local/sbin/proxmox-breakglass-root activate
-        sudo /usr/local/sbin/proxmox-breakglass-root status
-
-bootcmd:
-  - [bash, -lc, "systemctl enable nftables.service"]
+      Break-glass access (Proxmox host only via qm guest exec):
+        qm guest exec <VMID> -- bash -c "echo ALLOW_BREAKGLASS > /run/proxmox-breakglass.token"
+        qm guest exec <VMID> -- bash -c "sudo /usr/local/sbin/proxmox-breakglass-root activate"
 
 runcmd:
   - grep -q "da_DK.UTF-8 UTF-8" /etc/locale.gen || sed -i 's/^# *da_DK.UTF-8 UTF-8/da_DK.UTF-8 UTF-8/' /etc/locale.gen
   - locale-gen
   - systemctl enable --now nftables.service
   - nft -f /etc/nftables.conf
-  - systemctl start qemu-guest-agent.service
+  - systemctl enable --now qemu-guest-agent.service
   - systemctl enable --now fail2ban.service
   - systemctl enable --now unattended-upgrades.service
   - systemctl enable --now sync-ssh-keys.timer
