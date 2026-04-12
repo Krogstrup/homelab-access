@@ -1,42 +1,31 @@
 # homelab-access
 
-Centralized SSH access control for my homelab.
+Centralized SSH access control for homelab VMs, with a hardened cloud-init template for Proxmox.
 
 ## Overview
 
-This repository defines which SSH keys are allowed to access my virtual machines.
+This repository keeps identity and authorization separate:
 
-- GitHub is used as the source of all public SSH keys (identity)
-- This repo defines which keys are allowed via fingerprints (authorization)
-- VMs automatically sync and enforce access using a scheduled script
+- **Identity:** GitHub public keys (`https://github.com/<user>.keys`)
+- **Authorization:** local fingerprint allow-list (`allowed_keys.txt`)
+- **Enforcement:** VM-local sync script updates `authorized_keys`
 
-## How it works
+## Security properties
 
-1. All SSH keys are stored in GitHub:
-   https://github.com/<your-username>.keys
+- SSH is key-only from first boot.
+- Root SSH login is disabled from first boot.
+- Root account is locked by default.
+- Invalid/empty remote data cannot wipe existing authorized access.
+- nftables + fail2ban are aligned (fail2ban bans via nftables).
 
-2. This repository contains:
-   - allowed_keys.txt → list of approved key fingerprints
+## Break-glass model (Proxmox)
 
-3. Each VM:
-   - fetches keys from GitHub
-   - filters them using this allow-list
-   - updates authorized_keys automatically
+A console-only recovery path is included:
 
-## Access control
+```bash
+sudo /usr/local/sbin/proxmox-breakglass-root activate
+```
 
-- Add a device:
-  - Add SSH key to GitHub
-  - Add fingerprint to allowed_keys.txt
-
-- Remove access:
-  - Remove fingerprint from allowed_keys.txt
-
-Changes propagate automatically to all VMs.
-
-## Design goals
-
-- Simple
-- Fully automated
-- No per-VM configuration
-- Centralized control
+- Generates a temporary root password.
+- Logs the action in journal/syslog.
+- Automatically relocks root after timeout.
