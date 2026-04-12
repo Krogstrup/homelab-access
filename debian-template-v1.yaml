@@ -1,21 +1,18 @@
 #cloud-config
 
 manage_etc_hosts: true
-
 timezone: Europe/Copenhagen
 locale: C.UTF-8
 
+ssh_pwauth: false
+disable_root: true
+
 users:
   - name: admin
-    groups: sudo
+    groups: [sudo]
     shell: /bin/bash
     sudo: ALL=(ALL) NOPASSWD:ALL
-
-  - name: root
-    lock_passwd: false
-    passwd: "$6$uq5CNl80xqrG7jiB$LoNr1gv/rGtVa8DqEuYv7475mz.JVfGYWNyte25A7i1kpBGBmKmO/TjO9Bj483.42DGtvUZBEfTFzUMnROW0.0"
-
-disable_root: false
+    lock_passwd: true
 
 apt:
   conf: |
@@ -37,10 +34,12 @@ packages:
   - locales
   - console-setup
   - e2fsprogs
+  - openssh-client
+  - openssl
 
 write_files:
-
   - path: /etc/default/locale
+    permissions: '0644'
     content: |
       LANG=C.UTF-8
       LC_TIME=da_DK.UTF-8
@@ -49,6 +48,7 @@ write_files:
       LC_PAPER=da_DK.UTF-8
 
   - path: /etc/default/keyboard
+    permissions: '0644'
     content: |
       XKBMODEL="pc105"
       XKBLAYOUT="dk"
@@ -57,13 +57,24 @@ write_files:
       BACKSPACE="guess"
 
   - path: /etc/default/console-setup
+    permissions: '0644'
     content: |
       CHARMAP="UTF-8"
       CODESET="Lat15"
       FONTFACE="Terminus"
       FONTSIZE="16x32"
 
-  # SSH key sync (declarative + safe)
+  - path: /etc/ssh/sshd_config.d/10-cloud-hardening.conf
+    permissions: '0644'
+    content: |
+      PasswordAuthentication no
+      KbdInteractiveAuthentication no
+      ChallengeResponseAuthentication no
+      PubkeyAuthentication yes
+      PermitRootLogin no
+      PermitEmptyPasswords no
+      UsePAM yes
+
   - path: /usr/local/bin/sync_SSH_keys.sh
     permissions: '0755'
     content: |
@@ -71,86 +82,216 @@ write_files:
       set -euo pipefail
 
       TARGET_USER="admin"
+      TARGET_HOME="/home/${TARGET_USER}"
+      AUTH_DIR="${TARGET_HOME}/.ssh"
+      AUTH_KEYS="${AUTH_DIR}/authorized_keys"
       GH_USER="krogstrup"
-      ALLOW_URL="https://raw.githubusercontent.com/$GH_USER/homelab-access/main/allowed_keys.txt"
+      ALLOW_URL="https://raw.githubusercontent.com/${GH_USER}/homelab-access/main/allowed_keys.txt"
+      STATE_DIR="/var/lib/homelab-access"
+      LOCK_FILE="/run/lock/sync-ssh-keys.lock"
 
-      AUTH_KEYS="/home/$TARGET_USER/.ssh/authorized_keys"
+      mkdir -p "${STATE_DIR}" /run/lock
+      exec 9>"${LOCK_FILE}"
+      flock -n 9 || {
+        logger -t sync-ssh-keys "Another sync is already running; skipping"
+        exit 0
+      }
 
-      TMP_KEYS=$(mktemp)
-      TMP_ALLOW=$(mktemp)
-      CLEAN_ALLOW=$(mktemp)
-      NEW_KEYS=$(mktemp)
+      TMP_KEYS="$(mktemp)"
+      TMP_ALLOW="$(mktemp)"
+      TMP_ALLOW_CLEAN="$(mktemp)"
+      TMP_NEW_KEYS="$(mktemp)"
+      trap 'rm -f "${TMP_KEYS}" "${TMP_ALLOW}" "${TMP_ALLOW_CLEAN}" "${TMP_NEW_KEYS}"' EXIT
 
-      trap 'rm -f "$TMP_KEYS" "$TMP_ALLOW" "$CLEAN_ALLOW" "$NEW_KEYS"' EXIT
-
-      retry() {
-        for i in {1..5}; do
-          "$@" && return 0
-          sleep 5
+      retry_curl() {
+        local url="$1"
+        local output="$2"
+        local attempt=0
+        local max_attempts=5
+        while [ "${attempt}" -lt "${max_attempts}" ]; do
+          if curl --proto '=https' --tlsv1.2 --fail --silent --show-error \
+              --connect-timeout 5 --max-time 20 \
+              "${url}" > "${output}"; then
+            return 0
+          fi
+          attempt=$((attempt + 1))
+          sleep $((attempt * 2))
         done
         return 1
       }
 
-      logger "SSH sync: fetching sources"
-
-      retry curl --proto '=https' --tlsv1.2 --fail --silent --show-error \
-        https://github.com/$GH_USER.keys > "$TMP_KEYS" || {
-        logger "SSH sync: failed to fetch GitHub keys"
+      logger -t sync-ssh-keys "Fetching GitHub keys and allow-list"
+      retry_curl "https://github.com/${GH_USER}.keys" "${TMP_KEYS}" || {
+        logger -t sync-ssh-keys "Failed to fetch GitHub keys; leaving existing authorized_keys unchanged"
         exit 1
       }
 
-      retry curl --proto '=https' --tlsv1.2 --fail --silent --show-error \
-        "$ALLOW_URL" > "$TMP_ALLOW" || {
-        logger "SSH sync: failed to fetch allowlist"
+      retry_curl "${ALLOW_URL}" "${TMP_ALLOW}" || {
+        logger -t sync-ssh-keys "Failed to fetch allow-list; leaving existing authorized_keys unchanged"
         exit 1
       }
 
-      [ -s "$TMP_KEYS" ] || { logger "SSH sync: empty GitHub keys"; exit 1; }
-      [ -s "$TMP_ALLOW" ] || { logger "SSH sync: empty allowlist"; exit 1; }
+      grep -Ev '^[[:space:]]*(#|$)' "${TMP_ALLOW}" | sort -u > "${TMP_ALLOW_CLEAN}" || true
 
-      grep -vxE '^\s*#|^\s*$' "$TMP_ALLOW" > "$CLEAN_ALLOW"
-
-      mkdir -p /home/$TARGET_USER/.ssh
-      chown $TARGET_USER:$TARGET_USER /home/$TARGET_USER/.ssh
-      chmod 700 /home/$TARGET_USER/.ssh
-
-      while read -r key; do
-        fp=$(echo "$key" | ssh-keygen -lf - 2>/dev/null | awk '{print $2}')
-        fp=${fp#SHA256:}
-
-        [ -n "$fp" ] || continue
-
-        if grep -qxF "$fp" "$CLEAN_ALLOW"; then
-          echo "$key" >> "$NEW_KEYS"
-        fi
-      done < "$TMP_KEYS"
-
-      if [ -s "$NEW_KEYS" ]; then
-        mv "$NEW_KEYS" "$AUTH_KEYS"
-        chown $TARGET_USER:$TARGET_USER "$AUTH_KEYS"
-        chmod 600 "$AUTH_KEYS"
-        logger "SSH sync: keys updated"
-      else
-        logger "SSH sync: no valid keys matched — keeping existing keys"
+      if [ ! -s "${TMP_KEYS}" ]; then
+        logger -t sync-ssh-keys "GitHub returned no keys; leaving existing authorized_keys unchanged"
+        exit 1
       fi
 
-  # nftables
+      if [ ! -s "${TMP_ALLOW_CLEAN}" ]; then
+        logger -t sync-ssh-keys "Allow-list is empty/invalid; leaving existing authorized_keys unchanged"
+        exit 1
+      fi
+
+      while IFS= read -r key_line; do
+        [ -n "${key_line}" ] || continue
+        fp_line="$(printf '%s\n' "${key_line}" | ssh-keygen -lf - 2>/dev/null || true)"
+        [ -n "${fp_line}" ] || continue
+
+        fingerprint="$(printf '%s\n' "${fp_line}" | awk '{print $2}')"
+        fingerprint="${fingerprint#SHA256:}"
+        [ -n "${fingerprint}" ] || continue
+
+        if grep -qxF "${fingerprint}" "${TMP_ALLOW_CLEAN}"; then
+          printf '%s\n' "${key_line}" >> "${TMP_NEW_KEYS}"
+        fi
+      done < "${TMP_KEYS}"
+
+      if [ ! -s "${TMP_NEW_KEYS}" ]; then
+        logger -t sync-ssh-keys "No valid keys after local fingerprint validation; refusing to replace existing authorized_keys"
+        exit 1
+      fi
+
+      install -d -m 0700 -o "${TARGET_USER}" -g "${TARGET_USER}" "${AUTH_DIR}"
+      install -m 0600 -o "${TARGET_USER}" -g "${TARGET_USER}" "${TMP_NEW_KEYS}" "${AUTH_KEYS}.new"
+      mv -f "${AUTH_KEYS}.new" "${AUTH_KEYS}"
+
+      date -u +%FT%TZ > "${STATE_DIR}/last_sync_utc"
+      logger -t sync-ssh-keys "authorized_keys updated successfully"
+
+  - path: /usr/local/bin/firstboot-converge.sh
+    permissions: '0755'
+    content: |
+      #!/bin/bash
+      set -euo pipefail
+
+      STATE_DIR="/var/lib/homelab-access"
+      MARKER_FILE="${STATE_DIR}/converged"
+
+      mkdir -p "${STATE_DIR}"
+
+      if [ -f "${MARKER_FILE}" ]; then
+        logger -t firstboot-converge "Convergence already completed; exiting"
+        exit 0
+      fi
+
+      logger -t firstboot-converge "Starting convergence"
+
+      if /usr/local/bin/sync_SSH_keys.sh; then
+        date -u +%FT%TZ > "${MARKER_FILE}"
+        logger -t firstboot-converge "Convergence successful"
+      else
+        logger -t firstboot-converge "Convergence deferred: key sync failed; timer will retry"
+        exit 1
+      fi
+
+  - path: /usr/local/sbin/proxmox-breakglass-root
+    permissions: '0700'
+    content: |
+      #!/bin/bash
+      set -euo pipefail
+
+      TTL_MINUTES="15"
+      LOG_TAG="breakglass-root"
+
+      usage() {
+        echo "Usage: $0 activate|expire|status"
+      }
+
+      ensure_root_and_console() {
+        [ "$(id -u)" -eq 0 ] || { echo "Must run as root"; exit 1; }
+        if [ ! -t 1 ]; then
+          echo "Must run from an interactive console"
+          exit 1
+        fi
+        if [ -n "${SSH_CONNECTION:-}" ] || [ -n "${SSH_TTY:-}" ]; then
+          echo "Break-glass activation is console-only; SSH sessions are not allowed"
+          exit 1
+        fi
+        case "$(tty || true)" in
+          /dev/tty*|/dev/console|/dev/hvc*|/dev/ttyS*) ;;
+          *)
+            echo "Unsupported terminal for break-glass activation"
+            exit 1
+            ;;
+        esac
+      }
+
+      activate() {
+        ensure_root_and_console
+
+        local tty_name
+        tty_name="$(tty || true)"
+        logger -t "${LOG_TAG}" "Activation requested from ${tty_name}"
+
+        passwd -u root >/dev/null 2>&1 || true
+        local password
+        password="$(openssl rand -base64 24 | tr -d '\n')"
+        echo "root:${password}" | chpasswd
+
+        systemd-run --unit breakglass-root-expire --on-active="${TTL_MINUTES}m" --collect \
+          /usr/local/sbin/proxmox-breakglass-root expire >/dev/null
+
+        echo "[BREAKGLASS] Root password is valid for ${TTL_MINUTES} minutes:"
+        echo "${password}"
+        logger -t "${LOG_TAG}" "Temporary root credential issued for ${TTL_MINUTES} minutes"
+      }
+
+      expire() {
+        passwd -l root >/dev/null 2>&1 || true
+        logger -t "${LOG_TAG}" "Root account relocked"
+      }
+
+      status() {
+        local pw_state
+        pw_state="$(passwd -S root | awk '{print $2}')"
+        if [ "${pw_state}" = "L" ]; then
+          echo "root account is locked"
+        else
+          echo "root account is unlocked"
+        fi
+
+        if systemctl is-active --quiet breakglass-root-expire.service; then
+          echo "expiry timer unit is active"
+        else
+          echo "no active expiry timer"
+        fi
+      }
+
+      case "${1:-}" in
+        activate) activate ;;
+        expire) expire ;;
+        status) status ;;
+        *) usage; exit 1 ;;
+      esac
+
   - path: /etc/nftables.conf
+    permissions: '0644'
     content: |
       table inet filter {
-
         chain input {
           type filter hook input priority 0;
           policy drop;
 
+          ct state invalid drop
           ct state established,related accept
           iif lo accept
 
-          udp sport 67 udp dport 68 accept
-          udp sport 68 udp dport 67 accept
-
-          tcp dport 22 accept
           ip protocol icmp accept
+          ip6 nexthdr icmpv6 accept
+
+          tcp dport 22 ct state new limit rate 30/minute burst 20 packets accept
+          tcp dport 22 drop
         }
 
         chain forward {
@@ -164,128 +305,107 @@ write_files:
         }
       }
 
-  # Convergence engine (safe)
-  - path: /usr/local/bin/firstboot-converge.sh
-    permissions: '0755'
-    content: |
-       #!/bin/bash
-        set -e
-
-        logger "Starting convergence phase"
-
-        AUTH_KEYS="/home/admin/.ssh/authorized_keys"
-
-        # Wait for network
-        for i in {1..30}; do
-          ping -c1 1.1.1.1 >/dev/null 2>&1 && getent hosts github.com >/dev/null 2>&1 && break
-          sleep 2
-        done
-
-        if ! ping -c1 1.1.1.1 >/dev/null 2>&1; then
-          logger "No network - skipping convergence"
-        exit 0
-        fi
-
-        # Robust sync retry
-        SYNC_OK=0
-        for i in {1..5}; do
-          if /usr/local/bin/sync_SSH_keys.sh; then
-            SYNC_OK=1
-            break
-          fi
-            sleep 10
-        done
-
-        if [ "$SYNC_OK" -ne 1 ]; then
-          logger "SSH sync failed after retries"
-        fi
-
-        # Ensure filesystem settled
-        sleep 2
-
-        if [ -s "$AUTH_KEYS" ]; then
-          logger "Keys present — applying hardening"
-
-          systemctl enable nftables
-          systemctl start nftables
-
-          sed -i 's/^#\?PermitRootLogin.*/PermitRootLogin no/' /etc/ssh/sshd_config
-          sed -i 's/^#\?PasswordAuthentication.*/PasswordAuthentication no/' /etc/ssh/sshd_config
-          sed -i 's/^#\?PubkeyAuthentication.*/PubkeyAuthentication yes/' /etc/ssh/sshd_config
-
-          systemctl restart ssh
-
-          logger "Convergence complete"
-        else
-          logger "No SSH keys found — skipping hardening to avoid lockout"
-        fi
-
-  - path: /etc/systemd/system/firstboot-converge.service
-    content: |
-      [Unit]
-      Description=First boot convergence
-      After=network-online.target systemd-resolved.service
-      Wants=network-online.target
-
-      [Service]
-      Type=oneshot
-      ExecStart=/usr/local/bin/firstboot-converge.sh
-
-      [Install]
-      WantedBy=multi-user.target
-
-  - path: /etc/systemd/system/sync-ssh-keys.timer
-    content: |
-      [Unit]
-      Description=SSH key sync
-
-      [Timer]
-      OnBootSec=2min
-      OnUnitActiveSec=15min
-
-      [Install]
-      WantedBy=timers.target
-
-  - path: /etc/systemd/system/sync-ssh-keys.service
-    content: |
-      [Service]
-      Type=oneshot
-      ExecStart=/usr/local/bin/sync_SSH_keys.sh
-
-  - path: /etc/apt/apt.conf.d/20auto-upgrades
-    content: |
-      APT::Periodic::Update-Package-Lists "1";
-      APT::Periodic::Unattended-Upgrade "1";
-
   - path: /etc/fail2ban/jail.local
+    permissions: '0644'
     content: |
       [DEFAULT]
       bantime = 1h
       findtime = 10m
       maxretry = 5
       backend = systemd
+      banaction = nftables-multiport
 
       [sshd]
       enabled = true
+      port = 22
+      logpath = %(sshd_log)s
+
+  - path: /etc/systemd/system/firstboot-converge.service
+    permissions: '0644'
+    content: |
+      [Unit]
+      Description=One-time first boot convergence
+      Wants=network-online.target
+      After=network-online.target
+      ConditionPathExists=!/var/lib/homelab-access/converged
+
+      [Service]
+      Type=oneshot
+      ExecStart=/usr/local/bin/firstboot-converge.sh
+      RemainAfterExit=yes
+
+      [Install]
+      WantedBy=multi-user.target
+
+  - path: /etc/systemd/system/sync-ssh-keys.service
+    permissions: '0644'
+    content: |
+      [Unit]
+      Description=Synchronize SSH authorized_keys from GitHub + allow-list
+      Wants=network-online.target
+      After=network-online.target
+
+      [Service]
+      Type=oneshot
+      ExecStart=/usr/local/bin/sync_SSH_keys.sh
+
+  - path: /etc/systemd/system/breakglass-root-lock.service
+    permissions: '0644'
+    content: |
+      [Unit]
+      Description=Ensure root account is locked at boot
+      DefaultDependencies=no
+      After=local-fs.target
+      Before=multi-user.target ssh.service
+
+      [Service]
+      Type=oneshot
+      ExecStart=/usr/local/sbin/proxmox-breakglass-root expire
+
+      [Install]
+      WantedBy=multi-user.target
+
+  - path: /etc/systemd/system/sync-ssh-keys.timer
+    permissions: '0644'
+    content: |
+      [Unit]
+      Description=Periodic SSH key synchronization
+
+      [Timer]
+      OnBootSec=2min
+      OnUnitActiveSec=15min
+      RandomizedDelaySec=30s
+      Persistent=true
+
+      [Install]
+      WantedBy=timers.target
+
+  - path: /etc/apt/apt.conf.d/20auto-upgrades
+    permissions: '0644'
+    content: |
+      APT::Periodic::Update-Package-Lists "1";
+      APT::Periodic::Unattended-Upgrade "1";
+
+  - path: /etc/motd.d/99-breakglass
+    permissions: '0644'
+    content: |
+      Break-glass access (Proxmox console only):
+        sudo /usr/local/sbin/proxmox-breakglass-root activate
+        sudo /usr/local/sbin/proxmox-breakglass-root status
+
+bootcmd:
+  - [bash, -lc, "systemctl enable nftables.service"]
 
 runcmd:
-  - grep -q "da_DK.UTF-8 UTF-8" /etc/locale.gen || \
-      sed -i 's/^# *da_DK.UTF-8 UTF-8/da_DK.UTF-8 UTF-8/' /etc/locale.gen
-
-  - locale-gen || true
-
-
-  - systemctl disable nftables || true
-  - systemctl stop nftables || true
-
-  - systemctl start qemu-guest-agent
-
-  - systemctl enable --now fail2ban
-  - systemctl enable --now unattended-upgrades
-
-  - systemctl enable firstboot-converge.service
-  - systemctl start firstboot-converge.service || true
-
+  - grep -q "da_DK.UTF-8 UTF-8" /etc/locale.gen || sed -i 's/^# *da_DK.UTF-8 UTF-8/da_DK.UTF-8 UTF-8/' /etc/locale.gen
+  - locale-gen
+  - systemctl enable --now nftables.service
+  - nft -f /etc/nftables.conf
+  - systemctl start qemu-guest-agent.service
+  - systemctl enable --now fail2ban.service
+  - systemctl enable --now unattended-upgrades.service
   - systemctl enable --now sync-ssh-keys.timer
+  - systemctl enable --now firstboot-converge.service
+  - systemctl enable --now breakglass-root-lock.service
 
-final_message: "Golden Template v1 (DK) ready."
+final_message: "Golden Template v1 hardened and ready."

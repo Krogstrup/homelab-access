@@ -8,48 +8,34 @@ https://github.com/settings/keys
 
 Add your public keys.
 
----
-
-## 2. Get Key Fingerprint
+## 2. Get key fingerprint
 
 ```bash
 ssh-keygen -lf <key>.pub
 ```
 
----
+Use the SHA256 fingerprint value (without the `SHA256:` prefix).
 
-## 3. Add to Allow List
+## 3. Add to allow-list
 
-Edit:
+Edit `allowed_keys.txt` and add the approved fingerprint.
 
-allowed_keys.txt
-
----
-
-## 4. Deploy Script to VM
-
-Copy:
-
-sync_SSH_keys.sh
-
----
-
-## 5. Run Script
+## 4. Deploy sync script
 
 ```bash
-./sync_SSH_keys.sh
+sudo install -m 0755 sync_SSH_keys.sh /usr/local/bin/sync_SSH_keys.sh
 ```
 
----
-
-## 6. Automate
+## 5. Run once
 
 ```bash
-crontab -e
+sudo /usr/local/bin/sync_SSH_keys.sh
 ```
 
-Add:
+## 6. Automate with systemd timer
 
-```cron
-*/15 * * * * /usr/local/bin/sync_SSH_keys.sh
+```bash
+sudo cp debian-template-v1.yaml /var/lib/cloud/seed/nocloud/user-data
 ```
+
+Cloud-init writes and enables `sync-ssh-keys.timer` (`OnUnitActiveSec=15min`).
