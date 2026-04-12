@@ -365,6 +365,19 @@ write_files:
       [Install]
       WantedBy=multi-user.target
 
+  - path: /etc/systemd/system/sync-ssh-keys.service
+    permissions: '0644'
+    content: |
+      [Unit]
+      Description=Synchronize SSH authorized_keys from GitHub + allow-list
+      Wants=network-online.target
+      After=network-online.target
+
+      [Service]
+      Type=oneshot
+      ExecStart=/usr/local/bin/sync_SSH_keys.sh
+      ExecStartPost=/bin/systemctl try-restart ssh.service
+
   - path: /etc/systemd/system/sync-ssh-keys.timer
     permissions: '0644'
     content: |
