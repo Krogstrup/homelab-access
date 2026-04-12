@@ -25,7 +25,9 @@
 ## Break-glass (Proxmox console)
 
 - Use `sudo /usr/local/sbin/proxmox-breakglass-root activate` from `qm terminal`.
+- Activation is rejected from SSH sessions (console-only enforcement).
 - Generates an ephemeral root password on demand.
 - Password expires automatically (root relocked after TTL).
+- Root is relocked at every boot by a dedicated systemd service.
 - All actions are logged to journal/syslog (`breakglass-root` tag).
 - Does not weaken remote SSH policy (root SSH remains disabled).

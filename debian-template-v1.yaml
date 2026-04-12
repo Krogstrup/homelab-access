@@ -35,6 +35,7 @@ packages:
   - console-setup
   - e2fsprogs
   - openssh-client
+  - openssl
 
 write_files:
   - path: /etc/default/locale
@@ -187,7 +188,6 @@ write_files:
       logger -t firstboot-converge "Starting convergence"
 
       if /usr/local/bin/sync_SSH_keys.sh; then
-        systemctl try-restart ssh.service
         date -u +%FT%TZ > "${MARKER_FILE}"
         logger -t firstboot-converge "Convergence successful"
       else
@@ -214,6 +214,17 @@ write_files:
           echo "Must run from an interactive console"
           exit 1
         fi
+        if [ -n "${SSH_CONNECTION:-}" ] || [ -n "${SSH_TTY:-}" ]; then
+          echo "Break-glass activation is console-only; SSH sessions are not allowed"
+          exit 1
+        fi
+        case "$(tty || true)" in
+          /dev/tty*|/dev/console|/dev/hvc*|/dev/ttyS*) ;;
+          *)
+            echo "Unsupported terminal for break-glass activation"
+            exit 1
+            ;;
+        esac
       }
 
       activate() {
@@ -279,7 +290,8 @@ write_files:
           ip protocol icmp accept
           ip6 nexthdr icmpv6 accept
 
-          tcp dport 22 ct state new accept
+          tcp dport 22 ct state new limit rate 30/minute burst 20 packets accept
+          tcp dport 22 drop
         }
 
         chain forward {
@@ -321,6 +333,34 @@ write_files:
       Type=oneshot
       ExecStart=/usr/local/bin/firstboot-converge.sh
       RemainAfterExit=yes
+
+      [Install]
+      WantedBy=multi-user.target
+
+  - path: /etc/systemd/system/sync-ssh-keys.service
+    permissions: '0644'
+    content: |
+      [Unit]
+      Description=Synchronize SSH authorized_keys from GitHub + allow-list
+      Wants=network-online.target
+      After=network-online.target
+
+      [Service]
+      Type=oneshot
+      ExecStart=/usr/local/bin/sync_SSH_keys.sh
+
+  - path: /etc/systemd/system/breakglass-root-lock.service
+    permissions: '0644'
+    content: |
+      [Unit]
+      Description=Ensure root account is locked at boot
+      DefaultDependencies=no
+      After=local-fs.target
+      Before=multi-user.target ssh.service
+
+      [Service]
+      Type=oneshot
+      ExecStart=/usr/local/sbin/proxmox-breakglass-root expire
 
       [Install]
       WantedBy=multi-user.target
@@ -379,5 +419,6 @@ runcmd:
   - systemctl enable --now unattended-upgrades.service
   - systemctl enable --now sync-ssh-keys.timer
   - systemctl enable --now firstboot-converge.service
+  - systemctl enable --now breakglass-root-lock.service
 
 final_message: "Golden Template v1 hardened and ready."

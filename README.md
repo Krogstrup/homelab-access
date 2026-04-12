@@ -27,5 +27,6 @@ sudo /usr/local/sbin/proxmox-breakglass-root activate
 ```
 
 - Generates a temporary root password.
+- Rejects activation from SSH sessions (console-only).
 - Logs the action in journal/syslog.
-- Automatically relocks root after timeout.
+- Automatically relocks root after timeout and on every boot.
