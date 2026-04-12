@@ -1,0 +1,291 @@
+#cloud-config
+
+manage_etc_hosts: true
+
+timezone: Europe/Copenhagen
+locale: C.UTF-8
+
+users:
+  - name: admin
+    groups: sudo
+    shell: /bin/bash
+    sudo: ALL=(ALL) NOPASSWD:ALL
+
+  - name: root
+    lock_passwd: false
+    passwd: "$6$uq5CNl80xqrG7jiB$LoNr1gv/rGtVa8DqEuYv7475mz.JVfGYWNyte25A7i1kpBGBmKmO/TjO9Bj483.42DGtvUZBEfTFzUMnROW0.0"
+
+disable_root: false
+
+apt:
+  conf: |
+    Dpkg::Options {
+      "--force-confdef";
+      "--force-confold";
+    }
+
+package_update: true
+package_upgrade: false
+package_reboot_if_required: true
+
+packages:
+  - curl
+  - qemu-guest-agent
+  - fail2ban
+  - unattended-upgrades
+  - nftables
+  - locales
+  - console-setup
+  - e2fsprogs
+
+write_files:
+
+  - path: /etc/default/locale
+    content: |
+      LANG=C.UTF-8
+      LC_TIME=da_DK.UTF-8
+      LC_NUMERIC=da_DK.UTF-8
+      LC_MONETARY=da_DK.UTF-8
+      LC_PAPER=da_DK.UTF-8
+
+  - path: /etc/default/keyboard
+    content: |
+      XKBMODEL="pc105"
+      XKBLAYOUT="dk"
+      XKBVARIANT=""
+      XKBOPTIONS=""
+      BACKSPACE="guess"
+
+  - path: /etc/default/console-setup
+    content: |
+      CHARMAP="UTF-8"
+      CODESET="Lat15"
+      FONTFACE="Terminus"
+      FONTSIZE="16x32"
+
+  # SSH key sync (declarative + safe)
+  - path: /usr/local/bin/sync_SSH_keys.sh
+    permissions: '0755'
+    content: |
+      #!/bin/bash
+      set -euo pipefail
+
+      TARGET_USER="admin"
+      GH_USER="krogstrup"
+      ALLOW_URL="https://raw.githubusercontent.com/$GH_USER/homelab-access/main/allowed_keys.txt"
+
+      AUTH_KEYS="/home/$TARGET_USER/.ssh/authorized_keys"
+
+      TMP_KEYS=$(mktemp)
+      TMP_ALLOW=$(mktemp)
+      CLEAN_ALLOW=$(mktemp)
+      NEW_KEYS=$(mktemp)
+
+      trap 'rm -f "$TMP_KEYS" "$TMP_ALLOW" "$CLEAN_ALLOW" "$NEW_KEYS"' EXIT
+
+      retry() {
+        for i in {1..5}; do
+          "$@" && return 0
+          sleep 5
+        done
+        return 1
+      }
+
+      logger "SSH sync: fetching sources"
+
+      retry curl --proto '=https' --tlsv1.2 --fail --silent --show-error \
+        https://github.com/$GH_USER.keys > "$TMP_KEYS" || {
+        logger "SSH sync: failed to fetch GitHub keys"
+        exit 1
+      }
+
+      retry curl --proto '=https' --tlsv1.2 --fail --silent --show-error \
+        "$ALLOW_URL" > "$TMP_ALLOW" || {
+        logger "SSH sync: failed to fetch allowlist"
+        exit 1
+      }
+
+      [ -s "$TMP_KEYS" ] || { logger "SSH sync: empty GitHub keys"; exit 1; }
+      [ -s "$TMP_ALLOW" ] || { logger "SSH sync: empty allowlist"; exit 1; }
+
+      grep -vxE '^\s*#|^\s*$' "$TMP_ALLOW" > "$CLEAN_ALLOW"
+
+      mkdir -p /home/$TARGET_USER/.ssh
+      chown $TARGET_USER:$TARGET_USER /home/$TARGET_USER/.ssh
+      chmod 700 /home/$TARGET_USER/.ssh
+
+      while read -r key; do
+        fp=$(echo "$key" | ssh-keygen -lf - 2>/dev/null | awk '{print $2}')
+        fp=${fp#SHA256:}
+
+        [ -n "$fp" ] || continue
+
+        if grep -qxF "$fp" "$CLEAN_ALLOW"; then
+          echo "$key" >> "$NEW_KEYS"
+        fi
+      done < "$TMP_KEYS"
+
+      if [ -s "$NEW_KEYS" ]; then
+        mv "$NEW_KEYS" "$AUTH_KEYS"
+        chown $TARGET_USER:$TARGET_USER "$AUTH_KEYS"
+        chmod 600 "$AUTH_KEYS"
+        logger "SSH sync: keys updated"
+      else
+        logger "SSH sync: no valid keys matched — keeping existing keys"
+      fi
+
+  # nftables
+  - path: /etc/nftables.conf
+    content: |
+      table inet filter {
+
+        chain input {
+          type filter hook input priority 0;
+          policy drop;
+
+          ct state established,related accept
+          iif lo accept
+
+          udp sport 67 udp dport 68 accept
+          udp sport 68 udp dport 67 accept
+
+          tcp dport 22 accept
+          ip protocol icmp accept
+        }
+
+        chain forward {
+          type filter hook forward priority 0;
+          policy drop;
+        }
+
+        chain output {
+          type filter hook output priority 0;
+          policy accept;
+        }
+      }
+
+  # Convergence engine (safe)
+  - path: /usr/local/bin/firstboot-converge.sh
+    permissions: '0755'
+    content: |
+       #!/bin/bash
+        set -e
+
+        logger "Starting convergence phase"
+
+        AUTH_KEYS="/home/admin/.ssh/authorized_keys"
+
+        # Wait for network
+        for i in {1..30}; do
+          ping -c1 1.1.1.1 >/dev/null 2>&1 && getent hosts github.com >/dev/null 2>&1 && break
+          sleep 2
+        done
+
+        if ! ping -c1 1.1.1.1 >/dev/null 2>&1; then
+          logger "No network - skipping convergence"
+        exit 0
+        fi
+
+        # Robust sync retry
+        SYNC_OK=0
+        for i in {1..5}; do
+          if /usr/local/bin/sync_SSH_keys.sh; then
+            SYNC_OK=1
+            break
+          fi
+            sleep 10
+        done
+
+        if [ "$SYNC_OK" -ne 1 ]; then
+          logger "SSH sync failed after retries"
+        fi
+
+        # Ensure filesystem settled
+        sleep 2
+
+        if [ -s "$AUTH_KEYS" ]; then
+          logger "Keys present — applying hardening"
+
+          systemctl enable nftables
+          systemctl start nftables
+
+          sed -i 's/^#\?PermitRootLogin.*/PermitRootLogin no/' /etc/ssh/sshd_config
+          sed -i 's/^#\?PasswordAuthentication.*/PasswordAuthentication no/' /etc/ssh/sshd_config
+          sed -i 's/^#\?PubkeyAuthentication.*/PubkeyAuthentication yes/' /etc/ssh/sshd_config
+
+          systemctl restart ssh
+
+          logger "Convergence complete"
+        else
+          logger "No SSH keys found — skipping hardening to avoid lockout"
+        fi
+
+  - path: /etc/systemd/system/firstboot-converge.service
+    content: |
+      [Unit]
+      Description=First boot convergence
+      After=network-online.target systemd-resolved.service
+      Wants=network-online.target
+
+      [Service]
+      Type=oneshot
+      ExecStart=/usr/local/bin/firstboot-converge.sh
+
+      [Install]
+      WantedBy=multi-user.target
+
+  - path: /etc/systemd/system/sync-ssh-keys.timer
+    content: |
+      [Unit]
+      Description=SSH key sync
+
+      [Timer]
+      OnBootSec=2min
+      OnUnitActiveSec=15min
+
+      [Install]
+      WantedBy=timers.target
+
+  - path: /etc/systemd/system/sync-ssh-keys.service
+    content: |
+      [Service]
+      Type=oneshot
+      ExecStart=/usr/local/bin/sync_SSH_keys.sh
+
+  - path: /etc/apt/apt.conf.d/20auto-upgrades
+    content: |
+      APT::Periodic::Update-Package-Lists "1";
+      APT::Periodic::Unattended-Upgrade "1";
+
+  - path: /etc/fail2ban/jail.local
+    content: |
+      [DEFAULT]
+      bantime = 1h
+      findtime = 10m
+      maxretry = 5
+      backend = systemd
+
+      [sshd]
+      enabled = true
+
+runcmd:
+  - grep -q "da_DK.UTF-8 UTF-8" /etc/locale.gen || \
+      sed -i 's/^# *da_DK.UTF-8 UTF-8/da_DK.UTF-8 UTF-8/' /etc/locale.gen
+
+  - locale-gen || true
+
+
+  - systemctl disable nftables || true
+  - systemctl stop nftables || true
+
+  - systemctl start qemu-guest-agent
+
+  - systemctl enable --now fail2ban
+  - systemctl enable --now unattended-upgrades
+
+  - systemctl enable firstboot-converge.service
+  - systemctl start firstboot-converge.service || true
+
+  - systemctl enable --now sync-ssh-keys.timer
+
+final_message: "Golden Template v1 (DK) ready."
